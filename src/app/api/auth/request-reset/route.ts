@@ -7,7 +7,11 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 export async function POST(request: NextRequest) {
   try {
-    if (!await allowAuthAttempt(request, 'request-reset')) {
+    const limit = await allowAuthAttempt(request, 'request-reset')
+    if (limit === 'unavailable') {
+      return NextResponse.json({ error: 'Service indisponible.' }, { status: 503 })
+    }
+    if (limit === 'limited') {
       return NextResponse.json({ error: 'Trop de tentatives. Réessaie plus tard.' }, { status: 429 })
     }
 
@@ -35,7 +39,7 @@ export async function POST(request: NextRequest) {
 
     // Pour éviter de leak si un email existe ou non, on renvoie toujours un succès
     if (error || !user) {
-      console.warn('Demande de reset pour email inexistant ou erreur:', error)
+      console.warn('Demande de reset pour email inexistant ou erreur:')
       return NextResponse.json(
         {
           message:
@@ -55,7 +59,7 @@ export async function POST(request: NextRequest) {
       .single()
 
     if (tokenError || !tokenRow) {
-      console.error('Erreur création token reset:', tokenError)
+      console.error('Erreur création token reset:')
       return NextResponse.json(
         { error: 'Erreur lors de la génération du lien de réinitialisation.' },
         { status: 500 }
@@ -78,8 +82,8 @@ export async function POST(request: NextRequest) {
         to: user.email as string,
         resetUrl,
       })
-    } catch (error) {
-      console.error('Erreur envoi email de reset (token créé quand même):', error)
+    } catch {
+      console.error('Erreur envoi email de reset (token créé quand même):')
       // On continue vers la réponse générique ci‑dessous.
     }
 
@@ -90,8 +94,8 @@ export async function POST(request: NextRequest) {
       },
       { status: 200 }
     )
-  } catch (error) {
-    console.error('Erreur request-reset:', error)
+  } catch {
+    console.error('Erreur request-reset:')
     return NextResponse.json(
       { error: 'Erreur lors de la demande de réinitialisation.' },
       { status: 500 }

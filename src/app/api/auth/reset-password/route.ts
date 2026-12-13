@@ -68,7 +68,7 @@ export async function POST(request: NextRequest) {
       .eq('id', userId)
 
     if (updateError) {
-      console.error('Erreur mise à jour mot de passe:', updateError)
+      console.error('Erreur mise à jour mot de passe:')
       return NextResponse.json(
         { error: 'Erreur lors de la mise à jour du mot de passe.' },
         { status: 500 }
@@ -82,15 +82,15 @@ export async function POST(request: NextRequest) {
       .eq('token', token)
 
     if (tokenUpdateError) {
-      console.error('Erreur mise à jour token reset:', tokenUpdateError)
+      console.error('Erreur mise à jour token reset:')
     }
 
     return NextResponse.json(
       { message: 'Mot de passe mis à jour avec succès. Tu peux maintenant te connecter.' },
       { status: 200 }
     )
-  } catch (error) {
-    console.error('Erreur reset-password:', error)
+  } catch {
+    console.error('Erreur reset-password:')
     return NextResponse.json(
       { error: 'Erreur lors de la réinitialisation du mot de passe.' },
       { status: 500 }
