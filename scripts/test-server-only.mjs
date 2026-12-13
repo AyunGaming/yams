@@ -30,9 +30,10 @@ function schema(core) {
       }
       continue
     }
-    sql.push(source)
-    if (file === migration) sql.push(source) // Verify repeatability.
+    if (file === migration) sql.push(read('supabase/audit_server_only.sql'), source)
+    sql.push(source) // Apply the hotfix twice to check repeatability.
   }
+  sql.push(read('supabase/audit_server_only.sql'))
   return sql.join('\n') + '\n' + read('tests/sql/security.sql')
 }
 

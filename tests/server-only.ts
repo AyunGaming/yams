@@ -1,3 +1,4 @@
+import { GET as history } from '../src/app/api/history/route'
 import { POST as register } from '../src/app/api/auth/register/route'
 import { POST as requestReset } from '../src/app/api/auth/request-reset/route'
 import { authenticateBackofficePassword, createSessionToken, requireBackoffice } from '../src/lib/backofficeAuth'
@@ -6,7 +7,7 @@ import { hashPassword } from '../src/lib/authServer'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { NextRequest } from 'next/server'
-import type { Server, Socket } from 'socket.io'
+import { play } from './socket-boundary'
 import { registerUser, confirmEmailToken, authenticateUser, getUserProfileById, generateJwt } from '../src/lib/authServer'
 import { createAdminClient } from '../src/lib/supabase/admin'
 import { POST as logout } from '../src/app/api/auth/logout/route'
@@ -15,7 +16,6 @@ import { POST as createGame } from '../src/app/api/games/route'
 import { POST as createTicket } from '../src/app/api/tickets/route'
 import { GET as readTicket } from '../src/app/api/tickets/[id]/route'
 import { PATCH as patchStats } from '../src/app/api/backoffice/players/[id]/stats/route'
-import { setupRoomHandlers } from '../src/server/socketRoomHandlers'
 
 async function verify() {
   const base = process.env.SUPABASE_URL
@@ -53,28 +53,18 @@ async function verify() {
   await assert.rejects(authenticateUser(email, password))
   const { token } = await authenticateUser(email, fresh)
   const other = { id: randomUUID(), email: 'other@example.invalid' }
+  await db.from('users').insert({ id: other.id, username: 'Teammate' }).throwOnError()
   const otherToken = generateJwt(other).token
   for (const variant of ['classic', 'ascending', 'descending']) {
     const response = await createGame(request({ variant, owner: other.id }, token))
     assert.equal(response.status, 201)
     const { game } = await response.json()
     assert.equal(game.owner, id)
-    const errors: string[] = []
-    const handlers = new Map<string, (args: object) => Promise<void>>()
-    const rooms = new Set<string>()
-    const socket = {
-      rooms, data: { authenticated: true, userId: other.id },
-      on: (name: string, handler: (args: object) => Promise<void>) => handlers.set(name, handler),
-      emit: (name: string, value: { message: string }) => { if (name === 'error') errors.push(value.message) }
-    }
-    setupRoomHandlers({} as Server, socket as unknown as Socket, new Map(), db)
-    const change = () => handlers.get('update_max_players')!({ roomId: game.id, maxPlayers: 8 })
-    await change()
-    rooms.add(game.id)
-    await change()
-    assert.match(errors[0], /refusé/)
-    assert.match(errors[1], /hôte/)
+    await play(db, game.id, token, otherToken)
   }
+  assert.equal((await (await history(request({}, token))).json()).data.length, 3)
+  const outsider = generateJwt({ id: randomUUID(), email: 'outsider@example.invalid' }).token
+  assert.deepEqual((await (await history(request({}, outsider))).json()).data, [])
   const response = await createTicket(request({ title: 'Fixture', description: 'Ticket fixture' }, token))
   assert.equal(response.status, 201)
   const ticket = { params: Promise.resolve({ id: (await response.json()).data.id }) }
