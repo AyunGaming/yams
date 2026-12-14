@@ -30,10 +30,19 @@ function schema(core) {
       }
       continue
     }
-    if (file === migration) sql.push(read('supabase/audit_server_only.sql'), source)
+    if (file === migration) {
+      sql.push(read('supabase/audit_server_only.sql'), read('supabase/confine_public_access.sql'),
+        read('tests/sql/p0_assertions.sql'), source)
+    }
     sql.push(source) // Apply the hotfix twice to check repeatability.
   }
-  sql.push(read('supabase/audit_server_only.sql'))
+  const placeholder = read(directory + '013_link_auth_local_with_users.sql').match(/\$2a\$[^']+/)[0]
+  sql.push(`INSERT INTO public.users(id,username) VALUES ('00000000-0000-0000-0000-000000000032','Recovery fixture');
+    INSERT INTO public.auth_local_users(id,email,password_hash,email_verified)
+      VALUES ('00000000-0000-0000-0000-000000000032','recovery@example.invalid','${placeholder}',true);
+    INSERT INTO public.password_reset_tokens(user_id) VALUES ('00000000-0000-0000-0000-000000000032');`,
+    read('supabase/retire_legacy_passwords.sql'), read('supabase/retire_legacy_passwords.sql'),
+    read('supabase/audit_server_only.sql'))
   return sql.join('\n') + '\n' + read('tests/sql/security.sql')
 }
 
@@ -56,6 +65,18 @@ async function verify(core) {
     assert.throws(() => run(read(directory + migration)), error =>
       String(error.stderr).includes('Inherited privileges on users for anon'))
     run('REVOKE inherited_reader FROM anon;')
+
+    // Restore a logical backup to a separate disposable database with the same role model.
+    const dump = execFileSync('docker',['exec',db,'pg_dump','-U','postgres','-Fc'], {maxBuffer: 8 * 1024 * 1024})
+    docker('exec',db,'createdb','-U','postgres','yams_restore')
+    execFileSync('docker',['exec','-i',db,'pg_restore','-U','postgres','--exit-on-error','-d','yams_restore'],
+      {input:dump,stdio:['pipe','ignore','inherit']})
+    const afterRestore = docker('exec',db,'psql','-U','postgres','-At','-d','yams_restore','-c',
+      "select count(*) from public.auth_local_users u join public.password_reset_tokens t on t.user_id=u.id where u.password_hash = '!yams-password-reset-required' and t.used")
+    assert.equal(afterRestore,'1')
+    execFileSync('docker',[...psql,'-d','yams_restore'],{
+      input:read('tests/sql/security.sql'),stdio:['pipe','ignore','inherit'] })
+    console.log('Logical restore PASS',core ? 'core' : 'main')
 
     const secret = randomUUID()
     api = docker('run','--rm','-d','--network','container:' + db,

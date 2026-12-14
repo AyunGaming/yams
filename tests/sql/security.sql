@@ -99,9 +99,14 @@ BEGIN
     'score',50,'won',true,'abandoned',false,'yams_count',0,'score_sheet','{}'::jsonb));
   PERFORM public.finalize_game('ABCDEF23',results);
   PERFORM public.finalize_game('ABCDEF23',results);
+  IF NOT public.record_canonical_game_result('ABCDEF24',player,'Fixture',0,false,true,0,
+       ARRAY[]::smallint[],0,'{}','timeout')
+     OR public.record_canonical_game_result('ABCDEF24',player,'Fixture',0,false,true,0,
+       ARRAY[]::smallint[],0,'{}','timeout')
+  THEN RAISE EXCEPTION 'Canonical retry regression'; END IF;
   PERFORM public.unlock_achievement(player,'create_game');
   PERFORM * FROM public.achievements_with_rarity_rank;
-  IF NOT EXISTS (SELECT FROM public.leaderboard WHERE id=player AND parties_jouees=1 AND xp>0)
+  IF NOT EXISTS (SELECT FROM public.leaderboard WHERE id=player AND parties_jouees=2 AND xp>0)
     OR NOT EXISTS (SELECT FROM public.user_achievements WHERE user_id=player)
     OR NOT EXISTS (SELECT FROM public.game_snapshots WHERE version=2)
   THEN RAISE EXCEPTION 'Persistence regression'; END IF;

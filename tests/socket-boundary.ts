@@ -10,7 +10,7 @@ import { createAuthMiddleware } from '../src/server/socketAuthMiddleware'
 import { setupRoomHandlers } from '../src/server/socketRoomHandlers'
 import { setupGameHandlers } from '../src/server/socketGameHandlers'
 import { clearAllTimers } from '../src/server/timerManager'
-import { getNextCategory } from '../src/lib/variantLogic'
+import { CATEGORY_ORDER, getNextCategory } from '../src/lib/variantLogic'
 
 function receive<T>(socket: Socket, event: string) {
   return new Promise<T>((resolve, reject) => {
@@ -76,7 +76,27 @@ export async function play(db: SupabaseClient, roomId: string, ownerToken: strin
     await left
     const restored = receive<GameState>(player, 'game_started')
     player.connect().emit('join_room', roomId)
-    assert.ok((await restored).players.some(p => p.id === player.id))
+    let currentState = await restored
+    assert.ok(currentState.players.some(p => p.id === player.id))
+    if (state.variant === 'classic') {
+      const completed = receive<{ reason: string }>(host, 'game_ended')
+      while (currentState.gameStatus !== 'finished') {
+        const turn = currentState.players[currentState.currentPlayerIndex]
+        const socket = turn.id === host.id ? host : player
+        const scoreCategory = CATEGORY_ORDER.descending.find(key => turn.scoreSheet[key] === null)
+        assert.ok(scoreCategory)
+        const roll = receive<GameState>(socket, 'game_update')
+        socket.emit('roll_dice', roomId)
+        await roll
+        const score = receive<GameState>(socket, 'game_update')
+        socket.emit('choose_score', { roomId, category: scoreCategory })
+        currentState = await score
+      }
+      assert.equal((await completed).reason, 'completed')
+      const results = await db.from('game_results').select('reason').eq('game_id', roomId).throwOnError()
+      assert.deepEqual(results.data?.map(row => row.reason), ['completed','completed'])
+      return
+    }
     const ended = receive<{ reason: string }>(host, 'game_ended')
     player.emit('abandon_game', roomId)
     assert.equal((await ended).reason, 'abandon')

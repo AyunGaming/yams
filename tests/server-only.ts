@@ -1,11 +1,14 @@
+import { generate } from 'otplib'
+import { POST as staffLogin } from '../src/app/api/backoffice/auth/login/route'
+import { POST as staffVerify } from '../src/app/api/backoffice/auth/verify/route'
 import { GET as history } from '../src/app/api/history/route'
 import { POST as register } from '../src/app/api/auth/register/route'
 import { POST as requestReset } from '../src/app/api/auth/request-reset/route'
-import { authenticateBackofficePassword, createSessionToken, requireBackoffice } from '../src/lib/backofficeAuth'
-import { hashOpaqueToken } from '../src/lib/backofficeCrypto'
+import { requireBackoffice } from '../src/lib/backofficeAuth'
+import { createTotpEnrollment, encryptTotpSecret, hashOpaqueToken } from '../src/lib/backofficeCrypto'
 import { hashPassword } from '../src/lib/authServer'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { NextRequest } from 'next/server'
 import { play } from './socket-boundary'
 import { registerUser, confirmEmailToken, authenticateUser, getUserProfileById, generateJwt } from '../src/lib/authServer'
@@ -73,13 +76,24 @@ async function verify() {
   assert.equal((await patchStats(request({ values: { xp: 1 } }, token), { params: Promise.resolve({ id }) })).status, 404)
   assert.equal((await logout()).cookies.get('yams_auth_token')?.value, '')
   process.env.BACKOFFICE_JWT_SECRET = randomUUID()
+  process.env.BACKOFFICE_TOTP_ENCRYPTION_KEY = randomBytes(32).toString('hex')
   const staff = { id: randomUUID(), email: 'staff@example.invalid', role: 'operator' as const }
   const device = randomUUID()
-  await db.from('backoffice_users').insert({ ...staff, password_hash: await hashPassword(fresh), totp_enabled: true }).throwOnError()
-  assert.ok(await authenticateBackofficePassword(staff.email, fresh))
+  const enrollment = createTotpEnrollment(staff.email)
+  await db.from('backoffice_users').insert({ ...staff, password_hash: await hashPassword(fresh), totp_enabled: true,
+    totp_secret_encrypted: encryptTotpSecret(enrollment.secret) }).throwOnError()
   await db.from('backoffice_devices').insert({ user_id: staff.id, token_hash: hashOpaqueToken(device),
     expires_at: new Date(Date.now() + 60000).toISOString() }).throwOnError()
-  const session = createSessionToken({ sub: staff.id, email: staff.email, role: staff.role, sessionVersion: 1 })
+  const staffPost = (body: object, challenge?: string) => new NextRequest('http://localhost/api', {
+    method: 'POST', headers: { origin: 'http://localhost', cookie: 'yams_bo_device=' + device +
+      (challenge ? '; yams_bo_challenge=' + challenge : '') }, body: JSON.stringify(body)
+  })
+  const challenge = (await staffLogin(staffPost({ email: staff.email, password: fresh }))).cookies.get('yams_bo_challenge')
+  assert.ok(challenge?.value)
+  assert.equal((await staffVerify(staffPost({ code: 'INVALID' }, challenge.value))).status, 400)
+  const code = await generate({ secret: enrollment.secret })
+  const session = (await staffVerify(staffPost({ code }, challenge.value))).cookies.get('yams_bo_session')?.value
+  assert.ok(session)
   const staffReq = new NextRequest('http://localhost/api', { headers: {
     cookie: 'yams_bo_device=' + device + '; yams_bo_session=' + session
   } })
@@ -87,6 +101,11 @@ async function verify() {
   assert.equal((await requireBackoffice(staffReq, 'admin')).response?.status, 403)
   await db.from('backoffice_users').update({ session_version: 2 }).eq('id', staff.id).throwOnError()
   assert.equal((await requireBackoffice(staffReq)).response?.status, 404)
+  const recoveryUser = '00000000-0000-0000-0000-000000000032'
+  await assert.rejects(authenticateUser('recovery@example.invalid', fresh), /Identifiants invalides/)
+  const recoveryToken = await db.from('password_reset_tokens').insert({user_id: recoveryUser}).select('token').single().throwOnError()
+  assert.equal((await reset(request({token: recoveryToken.data!.token, password:fresh}))).status, 200)
+  assert.equal((await authenticateUser('recovery@example.invalid', fresh)).user.id,recoveryUser)
   console.log('Auth, games, room authorization and tickets PASS')
 }
 void verify()
