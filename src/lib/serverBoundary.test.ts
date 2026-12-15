@@ -57,7 +57,8 @@ test('a replaced JWT signing key rejects the previous cookie', () => {
 
 test('paused custom server rejects HTTP and both Socket.IO transports', { timeout: 15_000 }, async t => {
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
-    env: { ...process.env, HOSTNAME: '127.0.0.1', PORT: '0', YAMS_MAINTENANCE_MODE: 'true' },
+    env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
+      NODE_ENV: 'test', HOSTNAME: '127.0.0.1', PORT: '0', YAMS_MAINTENANCE_MODE: 'true' },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   t.after(async () => {

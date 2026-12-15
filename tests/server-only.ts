@@ -1,4 +1,6 @@
 import { generate } from 'otplib'
+import bcrypt from 'bcryptjs'
+import { mock } from 'node:test'
 import { POST as staffLogin } from '../src/app/api/backoffice/auth/login/route'
 import { POST as staffVerify } from '../src/app/api/backoffice/auth/verify/route'
 import { GET as history } from '../src/app/api/history/route'
@@ -27,6 +29,7 @@ async function verify() {
   process.env.NEXT_PUBLIC_BASE_URL = 'https://recovery.example.invalid'
   const delivered: URL[] = []
   let limiterUnavailable = false
+  let expireBeforeConsume: (() => Promise<void>) | undefined
   const realFetch = globalThis.fetch
   globalThis.fetch = (input, init) => {
     const url = new URL(String(input))
@@ -43,6 +46,11 @@ async function verify() {
       return Promise.resolve(Response.json({ code: 'fixture_unavailable' }, { status: 503 }))
     }
     url.pathname = url.pathname.slice('/rest/v1'.length)
+    if (url.pathname === '/rpc/consume_password_reset' && expireBeforeConsume) {
+      const expire = expireBeforeConsume
+      expireBeforeConsume = undefined
+      return expire().then(() => realFetch(url, { ...init, redirect: 'error' }))
+    }
     return realFetch(url, { ...init, redirect: 'error' })
   }
   process.env.AUTH_JWT_SECRET = randomUUID()
@@ -59,6 +67,10 @@ async function verify() {
   const request = (body: object, token = '') => new NextRequest('http://localhost/api', {
     method: 'POST', headers: { cookie: 'yams_auth_token=' + token }, body: JSON.stringify(body)
   })
+  process.env.RENDER = 'true'
+  const consume = (body: object, source = '192.0.2.8') => reset(new NextRequest('http://localhost/api/auth/reset-password', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': source }, body: JSON.stringify(body),
+  }))
   const askReset = (address = email) => requestReset(new NextRequest('http://untrusted.example.invalid/api/auth/request-reset', {
     method: 'POST', headers: { 'x-forwarded-for': '192.0.2.1' }, body: JSON.stringify({ email: address })
   }))
@@ -99,11 +111,25 @@ async function verify() {
   const { data: undated } = await db.from('password_reset_tokens').insert({
     user_id: id, expires_at: null
   }).select('token').single().throwOnError()
-  for (const invalid of [randomUUID(), expired!.token, undated!.token]) {
-    const denied = await reset(request({ token: invalid, password: fresh }))
+  const { data: used } = await db.from('password_reset_tokens').insert({ user_id: id, used: true })
+    .select('token').single().throwOnError()
+  const hashSpy = mock.method(bcrypt, 'hash')
+  for (const invalid of [randomUUID(), expired!.token, undated!.token, used!.token]) {
+    const denied = await consume({ token: invalid, password: fresh })
     assert.equal(denied.status, 400)
     assert.deepEqual(await denied.json(), { error: 'Lien de réinitialisation invalide ou expiré.' })
   }
+  assert.equal(hashSpy.mock.callCount(), 0)
+  hashSpy.mock.restore()
+  const { data: expiring } = await db.from('password_reset_tokens').insert({ user_id: id })
+    .select('token').single().throwOnError()
+  expireBeforeConsume = async () => {
+    await db.from('password_reset_tokens').update({ expires_at: new Date(0).toISOString() })
+      .eq('token', expiring!.token).throwOnError()
+  }
+  assert.equal((await consume({ token: expiring!.token, password: fresh }, '192.0.2.9')).status, 400)
+  assert.equal(expireBeforeConsume, undefined)
+  assert.equal((await db.rpc('password_reset_is_usable', { p_token: expiring!.token }).throwOnError()).data, false)
   assert.equal((await authenticateUser(email, password)).user.id, id)
 
   await db.rpc('unlock_achievement',{p_user_id:id,p_achievement_id:'create_game'}).throwOnError()
@@ -115,12 +141,12 @@ async function verify() {
 
   const competitor = randomUUID()
   const responses = await Promise.all([fresh, competitor].map(password =>
-    reset(request({ token: issued, password }))
+    consume({ token: issued, password }, '192.0.2.10')
   ))
   assert.deepEqual(responses.map(r => r.status).sort(), [200, 400])
   const winner = responses[0].status === 200 ? fresh : competitor
   const loser = winner === fresh ? competitor : fresh
-  assert.equal((await reset(request({ token: issued, password: loser }))).status, 400)
+  assert.equal((await consume({ token: issued, password: loser }, '192.0.2.10')).status, 400)
   await assert.rejects(authenticateUser(email, loser), /Identifiants invalides/)
   await assert.rejects(authenticateUser(email, password), /Identifiants invalides/)
   const { token, user } = await authenticateUser(email, winner)
@@ -177,8 +203,25 @@ async function verify() {
   const recoveryUser = '00000000-0000-0000-0000-000000000032'
   await assert.rejects(authenticateUser('recovery@example.invalid', fresh), /Identifiants invalides/)
   const recoveryToken = await db.from('password_reset_tokens').insert({user_id: recoveryUser}).select('token').single().throwOnError()
-  assert.equal((await reset(request({token: recoveryToken.data!.token, password:fresh}))).status, 200)
+  assert.equal((await consume({token: recoveryToken.data!.token, password:fresh}, '192.0.2.11')).status, 200)
   assert.equal((await authenticateUser('recovery@example.invalid', fresh)).user.id,recoveryUser)
+  await db.from('auth_rate_limits').update({ attempts: 0, window_started_at: new Date().toISOString() })
+    .eq('bucket', 'reset-consume:global').throwOnError()
+  const boundedLoad = mock.method(bcrypt, 'hash')
+  const started = performance.now()
+  const statuses: number[] = []
+  for (let i = 1; i <= 40; i += 4) {
+    const responses = await Promise.all([0, 1, 2, 3].map(offset =>
+      consume({ token: randomUUID(), password: fresh }, '203.0.113.' + (i + offset)),
+    ))
+    statuses.push(...responses.map(response => response.status))
+  }
+  assert.equal(statuses.filter(status => status === 400).length, 30)
+  assert.equal(statuses.filter(status => status === 429).length, 10)
+  assert.equal(boundedLoad.mock.callCount(), 0)
+  boundedLoad.mock.restore()
+  console.log('Reset load PASS: 40 local requests, concurrency 4, 30 prechecks, 10 limited, zero bcrypt, '
+    + Math.round(performance.now() - started) + ' ms')
   console.log('Auth, games, room authorization and tickets PASS')
 }
 void verify()

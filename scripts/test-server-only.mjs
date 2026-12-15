@@ -42,6 +42,9 @@ function schema(core) {
       VALUES ('00000000-0000-0000-0000-000000000032','recovery@example.invalid','${placeholder}',true);
     INSERT INTO public.password_reset_tokens(user_id) VALUES ('00000000-0000-0000-0000-000000000032');`,
     read('supabase/retire_legacy_passwords.sql'), read('supabase/retire_legacy_passwords.sql'),
+    read('tests/sql/reset_link_invalidation_seed.sql'),
+    read('supabase/invalidate_legacy_reset_links.sql'), read('supabase/invalidate_legacy_reset_links.sql'),
+    read('tests/sql/reset_link_invalidation_assertions.sql'),
     read('supabase/audit_server_only.sql'))
   return sql.join('\n') + '\n' + read('tests/sql/security.sql')
 }
@@ -72,7 +75,7 @@ async function verify(core) {
     execFileSync('docker',['exec','-i',db,'pg_restore','-U','postgres','--exit-on-error','-d','yams_restore'],
       {input:dump,stdio:['pipe','ignore','inherit']})
     const afterRestore = docker('exec',db,'psql','-U','postgres','-At','-d','yams_restore','-c',
-      "select count(*) from public.auth_local_users u join public.password_reset_tokens t on t.user_id=u.id where u.password_hash = '!yams-password-reset-required' and t.used")
+      "select count(*) from public.auth_local_users u join public.password_reset_tokens t on t.user_id=u.id where u.password_hash = '!yams-password-reset-required' and t.used and u.email = 'recovery@example.invalid'")
     assert.equal(afterRestore,'1')
     execFileSync('docker',[...psql,'-d','yams_restore'],{
       input:read('tests/sql/security.sql'),stdio:['pipe','ignore','inherit'] })
@@ -93,6 +96,10 @@ async function verify(core) {
         const response = await fetch(url + '/' + resource + '?limit=0',{headers})
         assert.equal(response.status,role === 'service_role' ? 200 : role === 'anon' ? 401 : 403,role + '/' + resource + ' ' + response.status)
       }
+      const precheck = await fetch(url + '/rpc/password_reset_is_usable',{headers, method:'POST',
+        body: JSON.stringify({p_token:randomUUID()})})
+      assert.equal(precheck.status,role === 'service_role' ? 200 : role === 'anon' ? 401 : 403)
+      if (role === 'service_role') assert.equal(await precheck.json(),false)
       if (role !== 'service_role') {
         const deniedReset = await fetch(url + '/rpc/consume_password_reset',{headers, method:'POST',
           body: JSON.stringify({p_token:randomUUID(),p_password_hash:'invalid-fixture-hash'})})
