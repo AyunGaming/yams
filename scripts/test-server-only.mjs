@@ -93,12 +93,17 @@ async function verify(core) {
         const response = await fetch(url + '/' + resource + '?limit=0',{headers})
         assert.equal(response.status,role === 'service_role' ? 200 : role === 'anon' ? 401 : 403,role + '/' + resource + ' ' + response.status)
       }
+      if (role !== 'service_role') {
+        const deniedReset = await fetch(url + '/rpc/consume_password_reset',{headers, method:'POST',
+          body: JSON.stringify({p_token:randomUUID(),p_password_hash:'invalid-fixture-hash'})})
+        assert.equal(deniedReset.status,role === 'anon' ? 401 : 403)
+      }
       const response = await fetch(url + '/rpc/consume_auth_rate_limit',{headers, method:'POST',
         body: JSON.stringify({p_bucket:'fixture',p_limit:2,p_window_seconds:60})})
       assert.equal(response.status,role === 'service_role' ? 200 : role === 'anon' ? 401 : 403)
     }
     if (!core) execFileSync(process.execPath,['--import','tsx','tests/server-only.ts'], {
-      stdio:'inherit', env: { ...process.env, SUPABASE_URL:url,
+      stdio:'inherit', env: { ...process.env, SUPABASE_URL:url, BREVO_API_KEY:'fixture-only', BREVO_FROM_EMAIL:'test@example.invalid',
         SUPABASE_SERVICE_ROLE_KEY:jwt.sign({role:'service_role'},secret,{expiresIn:120}) }
     })
     console.log('PostgreSQL + PostgREST PASS',core ? 'core' : 'main')

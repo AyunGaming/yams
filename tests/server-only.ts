@@ -24,10 +24,24 @@ async function verify() {
   const base = process.env.SUPABASE_URL
   if (!base || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) throw new Error('Local test server required')
   // Supabase's gateway strips this prefix before forwarding to PostgREST.
+  process.env.NEXT_PUBLIC_BASE_URL = 'https://recovery.example.invalid'
+  const delivered: URL[] = []
+  let limiterUnavailable = false
   const realFetch = globalThis.fetch
   globalThis.fetch = (input, init) => {
     const url = new URL(String(input))
+    if (url.href === 'https://api.brevo.com/v3/smtp/email') {
+      const body = JSON.parse(String(init?.body)) as { textContent: string; to: { email: string }[] }
+      assert.equal(body.to[0].email, 'player@example.invalid')
+      const resetLink = body.textContent.match(/https:\/\/[^\s]+/)?.[0]
+      assert.ok(resetLink)
+      delivered.push(new URL(resetLink))
+      return Promise.resolve(new Response('{}', { status: 201 }))
+    }
     assert.ok(url.origin === base && url.pathname.startsWith('/rest/v1/'))
+    if (limiterUnavailable && url.pathname === '/rest/v1/rpc/consume_auth_rate_limit') {
+      return Promise.resolve(Response.json({ code: 'fixture_unavailable' }, { status: 503 }))
+    }
     url.pathname = url.pathname.slice('/rest/v1'.length)
     return realFetch(url, { ...init, redirect: 'error' })
   }
@@ -41,20 +55,79 @@ async function verify() {
   await assert.rejects(confirmEmailToken(registration.emailVerificationToken))
   assert.equal((await authenticateUser(email, password)).user.id, id)
   assert.equal((await getUserProfileById(id)).username, 'Fixture')
-  const { data } = await db.from('password_reset_tokens').insert({ user_id: id }).select('token').single()
   const fresh = randomUUID()
   const request = (body: object, token = '') => new NextRequest('http://localhost/api', {
     method: 'POST', headers: { cookie: 'yams_auth_token=' + token }, body: JSON.stringify(body)
   })
-  for (const route of [register, requestReset]) {
-    for (let i = 0; i < 5; i++) assert.equal((await route(request({}))).status, 400)
-    assert.equal((await route(request({}))).status, 429)
+  const askReset = (address = email) => requestReset(new NextRequest('http://untrusted.example.invalid/api/auth/request-reset', {
+    method: 'POST', headers: { 'x-forwarded-for': '192.0.2.1' }, body: JSON.stringify({ email: address })
+  }))
+  const countResetTokens = async () => {
+    const { count } = await db.from('password_reset_tokens').select('used', { count: 'exact', head: true })
+      .eq('user_id', id).throwOnError()
+    return count
   }
-  const payload = { token: data!.token, password: fresh }
-  assert.equal((await reset(request(payload))).status, 200)
-  assert.equal((await reset(request(payload))).status, 400)
-  await assert.rejects(authenticateUser(email, password))
-  const { token } = await authenticateUser(email, fresh)
+
+  for (let i = 0; i < 5; i++) assert.equal((await register(request({}))).status, 400)
+  assert.equal((await register(request({}))).status, 429)
+
+  const beforeRequest = await countResetTokens()
+  limiterUnavailable = true
+  assert.equal((await askReset()).status, 503)
+  limiterUnavailable = false
+  assert.equal(await countResetTokens(), beforeRequest)
+  assert.equal(delivered.length, 0)
+  const accepted = await askReset()
+  assert.equal(accepted.status, 200)
+  const unknownAccount = await askReset('unknown@example.invalid')
+  assert.equal(unknownAccount.status, 200)
+  assert.deepEqual(await unknownAccount.json(), await accepted.json())
+  for (let i = 0; i < 3; i++) assert.equal((await askReset('unknown@example.invalid')).status, 200)
+  assert.equal((await askReset()).status, 429)
+  assert.equal(await countResetTokens(), (beforeRequest ?? 0) + 1)
+  assert.equal(delivered.length, 1)
+  const [resetLink] = delivered
+  assert.equal(resetLink.origin, 'https://recovery.example.invalid')
+  assert.equal(resetLink.pathname, '/reset-password')
+  assert.equal(resetLink.search, '')
+  const issued = new URLSearchParams(resetLink.hash.slice(1)).get('token')
+  assert.ok(issued)
+
+  const { data: expired } = await db.from('password_reset_tokens').insert({
+    user_id: id, expires_at: new Date(0).toISOString()
+  }).select('token').single().throwOnError()
+  const { data: undated } = await db.from('password_reset_tokens').insert({
+    user_id: id, expires_at: null
+  }).select('token').single().throwOnError()
+  for (const invalid of [randomUUID(), expired!.token, undated!.token]) {
+    const denied = await reset(request({ token: invalid, password: fresh }))
+    assert.equal(denied.status, 400)
+    assert.deepEqual(await denied.json(), { error: 'Lien de réinitialisation invalide ou expiré.' })
+  }
+  assert.equal((await authenticateUser(email, password)).user.id, id)
+
+  await db.rpc('unlock_achievement',{p_user_id:id,p_achievement_id:'create_game'}).throwOnError()
+  const profile = await getUserProfileById(id)
+  const readAchievements = async () => (await db.from('user_achievements').select('achievement_id')
+    .eq('user_id', id).throwOnError()).data
+  const achievements = await readAchievements()
+  assert.ok(achievements?.length)
+
+  const competitor = randomUUID()
+  const responses = await Promise.all([fresh, competitor].map(password =>
+    reset(request({ token: issued, password }))
+  ))
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 400])
+  const winner = responses[0].status === 200 ? fresh : competitor
+  const loser = winner === fresh ? competitor : fresh
+  assert.equal((await reset(request({ token: issued, password: loser }))).status, 400)
+  await assert.rejects(authenticateUser(email, loser), /Identifiants invalides/)
+  await assert.rejects(authenticateUser(email, password), /Identifiants invalides/)
+  const { token, user } = await authenticateUser(email, winner)
+  assert.equal(user.id, id)
+  assert.deepEqual(await getUserProfileById(id), profile)
+  assert.deepEqual(await readAchievements(), achievements)
+  console.log('Password recovery PASS (simulated email, rate limiting, one-time concurrent reset, profile preserved)')
   const other = { id: randomUUID(), email: 'other@example.invalid' }
   await db.from('users').insert({ id: other.id, username: 'Teammate' }).throwOnError()
   const otherToken = generateJwt(other).token

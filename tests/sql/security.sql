@@ -42,7 +42,8 @@ BEGIN
       'UPDATE public.users SET xp=0','DELETE FROM public.games',
       'INSERT INTO public.game_results DEFAULT VALUES','UPDATE public.game_snapshots SET version=1',
       'INSERT INTO public.game_score_actions DEFAULT VALUES','INSERT INTO public.user_achievements DEFAULT VALUES',
-      'TRUNCATE public.auth_rate_limits','SELECT public.update_user_stats(null,1,true,false,0,1)',
+      'TRUNCATE public.auth_rate_limits','SELECT public.consume_password_reset(null,null)',
+      'SELECT public.update_user_stats(null,1,true,false,0,1)',
       'SELECT public.unlock_achievement(null,null)','SELECT public.finalize_game(null,null)',
       'SELECT public.consume_auth_rate_limit(null,1,1)','SELECT public.save_game_snapshot(null,null,0,null)'
     ] LOOP
@@ -76,12 +77,24 @@ $legacy$;
 ALTER FUNCTION public.test_stats_six(uuid,integer,boolean,boolean,integer,integer)
   RENAME TO update_user_stats;
 
+CREATE FUNCTION pg_temp.reject_reset_fixture_hash() RETURNS trigger LANGUAGE plpgsql AS $fail$
+BEGIN
+  IF NEW.password_hash = '$2b$10$' || repeat('x',53) THEN
+    RAISE check_violation USING MESSAGE = 'Synthetic password update failure';
+  END IF;
+  RETURN NEW;
+END
+$fail$;
+CREATE TRIGGER reject_reset_fixture_hash BEFORE UPDATE ON public.auth_local_users
+FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_reset_fixture_hash();
+
 SET LOCAL ROLE service_role;
 DO $server$
 DECLARE
   player uuid := gen_random_uuid();
   actor uuid := gen_random_uuid();
   results jsonb;
+  reset_token uuid;
 BEGIN
   IF has_table_privilege('public.users','TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
      OR has_table_privilege('public.achievements','UPDATE,INSERT,DELETE')
@@ -90,6 +103,15 @@ BEGIN
   THEN RAISE EXCEPTION 'Rate limiting failed'; END IF;
   INSERT INTO public.users(id,username) VALUES(player,'Fixture');
   INSERT INTO public.auth_local_users(id,email,password_hash) VALUES(player,'test@example.invalid','fixture');
+  INSERT INTO public.password_reset_tokens(user_id) VALUES(player) RETURNING token INTO reset_token;
+  BEGIN
+    PERFORM public.consume_password_reset(reset_token,'$2b$10$' || repeat('x',53));
+    RAISE EXCEPTION 'Synthetic reset should have failed';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  IF NOT EXISTS (SELECT FROM public.password_reset_tokens WHERE token=reset_token AND NOT used)
+     OR NOT EXISTS (SELECT FROM public.auth_local_users WHERE id=player AND password_hash='fixture')
+  THEN RAISE EXCEPTION 'Password reset left intermediate state'; END IF;
   INSERT INTO public.games(id,owner,variant) VALUES('ABCDEF23',player,'classic'),
     ('ABCDEF24',player,'ascending'),('ABCDEF25',player,'descending');
   IF public.save_game_snapshot('ABCDEF23','{}',0,null) <> 1 THEN RAISE EXCEPTION 'Snapshot'; END IF;

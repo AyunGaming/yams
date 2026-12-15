@@ -130,12 +130,7 @@ Si tu n'es pas à l'origine de cette demande, tu peux ignorer cet email.`
     `
   }
 
-  try {
-    await sendEmail({ to, subject, text, html })
-  } catch (error) {
-    console.error('❌ Erreur lors de l\'envoi de l\'email de réinitialisation:', error)
-    throw error
-  }
+  await sendEmail({ to, subject, text, html })
 }
 
 export async function sendBackofficeAccessEmail(params: { to: string; accessUrl: string }) {

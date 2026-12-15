@@ -100,3 +100,7 @@ Le projet partagé de test est actif et contient un schéma V2 avec des joueurs 
 - [ ] Qualification sur un projet hébergé représentatif, Advisor après correction, Storage et e-mail réel sur destinataire autorisé.
 - [ ] Sauvegarde de production et preuve de restauration des données et réglages du projet.
 - [ ] Décision sur les sessions actives, les alertes npm résiduelles et le traitement de l’historique Git.
+
+## Qualification v1 de la récupération
+
+Après 032 puis 033, la mission 4 qualifie 034 et le code qui l’appelle avant toute intervention sur les comptes. Les instructions de récupération Brevo et les critères de passage se trouvent dans [le résultat de la mission 3A](MISSION-3A-RESULTAT.md). La fenêtre de rotation JWT et de neutralisation est détaillée dans [la procédure de la mission 3B](MISSION-3B.md).
